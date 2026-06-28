@@ -1,0 +1,144 @@
+# sml-pg
+
+[![CI](https://github.com/sjqtentacles/sml-pg/actions/workflows/ci.yml/badge.svg)](https://github.com/sjqtentacles/sml-pg/actions/workflows/ci.yml)
+
+A pure, I/O-free codec for the **PostgreSQL frontend/backend wire protocol,
+version 3** in Standard ML. It `encode`s and `decode`s protocol *messages* to
+and from byte strings; it performs no sockets, FFI, or system calls, so it is
+trivially testable and byte-identical under MLton and Poly/ML.
+
+It is the protocol complement to the rest of the connectivity family — the repo
+already has `sml-redis` (a pure RESP codec), `sml-sql` (an in-memory engine),
+and `sml-sqlite`, but no Postgres. `sml-pg` is the missing wire codec for a real
+networked SQL database; pair it with a socket layer (e.g. `sml-serve`) at the
+I/O edge.
+
+## Framing
+
+Every message except the untagged startup request is framed as:
+
+```
+type-byte (1) | length (Int32, big-endian) | body...
+```
+
+where `length` counts itself plus the body but **not** the type byte. The
+`StartupMessage` has no type byte: it is just `length | body`, with the body
+beginning with the Int32 protocol version (`196608` = 3.0).
+
+Decoding is **streaming-friendly**: `decode` parses one message from the front
+of a buffer and reports how many bytes it consumed, returning `NONE` when the
+buffer does not yet hold a complete message (truncation). Drop the consumed
+prefix and call again to pull successive messages out of one buffer; `decodeAll`
+does this for you.
+
+## Usage
+
+```sml
+(* Open a session: send a startup packet. *)
+val hello = Pg.encode (Pg.startup { user = "alice", database = SOME "shop" })
+
+(* Run a simple query. *)
+val q = Pg.encode (Pg.Query "SELECT id, name FROM users")
+
+(* Decode the server's reply stream into a list of messages. *)
+val replyBytes = (* ...bytes read from the socket... *)
+val (msgs, leftover) = Pg.decodeAll replyBytes
+(* msgs might be:
+     [ RowDescription [{name="id",...}, {name="name",...}]
+     , DataRow [SOME "1", SOME "alice"]
+     , DataRow [SOME "2", NONE]            (* NULL name *)
+     , CommandComplete "SELECT 2"
+     , ReadyForQuery #"I" ]
+   leftover = bytes of an incomplete trailing message (0 if none) *)
+
+(* Pull out an error field by its single-byte code. *)
+fun describe (Pg.ErrorResponse fs) = Pg.noticeField fs #"M"  (* the message *)
+  | describe _ = NONE
+```
+
+## Messages
+
+Frontend: `StartupMessage`, `PasswordMessage`, `Query`, `Parse`, `Bind`,
+`Describe`, `Execute`, `Sync`, `Flush`, `Terminate`.
+
+Backend: `Authentication` (`AuthOk` / `AuthCleartextPassword` /
+`AuthMD5Password salt` / `AuthOther`), `ParameterStatus`, `BackendKeyData`,
+`RowDescription`, `DataRow`, `CommandComplete`, `EmptyQueryResponse`,
+`ReadyForQuery`, `ParseComplete`, `BindComplete`, `NoData`, `ErrorResponse`,
+`NoticeResponse`.
+
+Plus `Unknown of char * string` as an escape hatch for any type byte not
+modelled above (carrying the raw body), so unknown frames never crash a decode.
+
+## API
+
+```sml
+val protocolVersion : int                          (* 196608 *)
+val encode    : message -> string
+val decode    : string -> (message * int) option   (* msg + bytes consumed; NONE if truncated *)
+val decodeAll : string -> message list * int        (* all complete msgs + trailing byte count *)
+val startup   : { user : string, database : string option } -> message
+val noticeField : noticeFields -> char -> string option
+val md5Password : { user : string, password : string, salt : string } -> string
+```
+
+### Type-byte ambiguities
+
+A few type bytes are shared between a frontend and a backend message (`E` =
+Execute / ErrorResponse, `D` = Describe / DataRow, `S` = Sync / ParameterStatus).
+`decode` disambiguates by body structure (e.g. an empty body for `S` is `Sync`;
+`E` is tried as `Execute` first and falls back to `ErrorResponse`). This is
+unambiguous in practice because a given peer only ever sends one side's set.
+
+## Scope and limitations
+
+- **No I/O / TLS**: pure codec only; bring your own socket and `SSLRequest`/TLS.
+- **Column values are raw bytes**: `RowDescription` carries type OIDs but
+  `DataRow` columns are opaque `string option` (NONE = SQL NULL). Decoding
+  Postgres types (int4, text, timestamps, …) into ML values is left to callers.
+- **No SASL/SCRAM, COPY, or function-call protocol**.
+- **`md5Password` is out of scope** and raises `Fail`: it needs an MD5 hash this
+  codec does not bundle. Cleartext and MD5 *auth-request* messages are decoded,
+  but computing the MD5 response is the caller's responsibility.
+- **Int sizes**: lengths are 32-bit big-endian and interpreted as signed; very
+  large messages beyond host `Int` range are not supported.
+
+## Installing with smlpkg
+
+```sh
+smlpkg add github.com/sjqtentacles/sml-pg
+smlpkg sync
+```
+
+Reference from your `.mlb`:
+
+```
+src/pg.mlb
+```
+
+## Building and testing
+
+```sh
+make test        # MLton
+make test-poly   # Poly/ML
+make all-tests   # both
+make clean
+```
+
+## Project layout
+
+```
+sml.pkg
+Makefile
+src/
+  pg.sig     wire-protocol message types + codec signature
+  pg.sml     big-endian framing, encode/decode, streaming decodeAll
+  pg.mlb
+lib/github.com/sjqtentacles/sml-buffer/   (vendored: byte assembly)
+test/
+  test.sml   round-trips, exact byte layouts, truncation, streaming
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

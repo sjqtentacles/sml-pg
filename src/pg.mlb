@@ -1,0 +1,9 @@
+(* MLB for the sml-pg library: the vendored sml-buffer core plus the
+ * PostgreSQL wire-protocol v3 codec sources. Consumers reference this file.
+ *
+ * The dependency .mlb is brought in WITHOUT a `local` wrapper so that
+ * consumers (the test suite) can `open Buffer` alongside Pg. *)
+$(SML_LIB)/basis/basis.mlb
+../lib/github.com/sjqtentacles/sml-buffer/sources.mlb
+pg.sig
+pg.sml
