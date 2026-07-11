@@ -90,6 +90,36 @@ Execute / ErrorResponse, `D` = Describe / DataRow, `S` = Sync / ParameterStatus)
 `E` is tried as `Execute` first and falls back to `ErrorResponse`). This is
 unambiguous in practice because a given peer only ever sends one side's set.
 
+## Example
+
+`make example` builds and runs [`examples/demo.sml`](examples/demo.sml), which
+constructs a startup handshake, a simple query, a mocked backend reply stream,
+and an error response, entirely in memory (no socket, no real server), and
+decodes them back (output is byte-identical under MLton and Poly/ML):
+
+```
+-- Frontend: startup handshake --
+  encoded StartupMessage: 34 bytes
+  decoded 34 bytes, params: user=alice, database=shop
+
+-- Frontend: simple query --
+  encoded Query: 32 bytes
+
+-- Backend: mocked reply stream --
+  decoded 8 messages, 0 trailing bytes
+  Authentication: Ok
+  ParameterStatus: server_version=16.0
+  BackendKeyData: pid=4242 key=9999
+  RowDescription: id, name
+  DataRow: 1, alice
+  DataRow: 2, NULL
+  CommandComplete: SELECT 2
+  ReadyForQuery: I
+
+-- Backend: error response --
+  ERROR: relation "users" does not exist (42P01)
+```
+
 ## Scope and limitations
 
 - **No I/O / TLS**: pure codec only; bring your own socket and `SSLRequest`/TLS.
