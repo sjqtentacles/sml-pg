@@ -207,6 +207,10 @@ struct
       val () = check "frontend E is Execute"
                  (from P.Frontend (P.encode (P.Execute { portal = "Sx", maxRows = 16777216 }))
                   = SOME (P.Execute { portal = "Sx", maxRows = 16777216 }))
+      (* 0x01010000 rows: "Sx" NUL 01 01 00 00 also has the shape of an error *)
+      val () = check "decode: Execute with a large row limit"
+                 (Option.map #1 (P.decode (P.encode (P.Execute { portal = "Sx", maxRows = 16842752 })))
+                  = SOME (P.Execute { portal = "Sx", maxRows = 16842752 }))
       val copyOut = frame (#"H", "\000\000\001\000\000")
       val () = check "backend H is not Flush"
                  (from P.Backend copyOut = SOME (P.Unknown (#"H", "\000\000\001\000\000")))
@@ -231,6 +235,12 @@ struct
                           = SOME (P.Describe { kind = #"S", name = "n" }))
       val () = check "a type the side does not send is Unknown"
                  (from P.Backend (P.encode (P.Query "q")) = SOME (P.Unknown (#"Q", "q\000")))
+      (* protocol 3.2: the key is the rest of the message *)
+      val longKey = "\000\000\004\210abcdefgh"
+      val () = check "K with an 8-byte key is Unknown"
+                 (((from P.Backend (frame (#"K", longKey)) = SOME (P.Unknown (#"K", longKey))
+                    andalso Option.map #1 (P.decode (frame (#"K", longKey)))
+                            = SOME (P.Unknown (#"K", longKey)))) handle P.Malformed _ => false)
       val () = check "decodeAllFrom"
                  (P.decodeAllFrom P.Backend (shortError ^ ready ^ "Z\000")
                   = ([err, P.ReadyForQuery #"I"], 2))
@@ -322,6 +332,8 @@ struct
                  (P.bindFormats (P.Bind { portal = "p", statement = "s", params = [NONE] })
                   = SOME { portal = "p", statement = "s", paramFormats = [],
                            params = [NONE], resultFormats = [] })
+      val () = check "bindFormats of an Unknown that is not a Bind"
+                 ((P.bindFormats (P.Unknown (#"B", "x")) = NONE) handle _ => false)
       val () = check "format count must be 0, 1 or one per parameter"
                  ((ignore (P.bindWithFormats { portal = "", statement = "", paramFormats = [1, 0],
                                                params = [NONE], resultFormats = [] }); false)

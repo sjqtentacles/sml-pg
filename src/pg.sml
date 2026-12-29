@@ -326,6 +326,10 @@ struct
       if atEnd r then v else malformed tag "trailing bytes in body"
     end
 
+  (* A frame handed to the caller unparsed. *)
+  fun unknown ({ tag, s, lo, hi } : frame) =
+    Unknown (Option.getOpt (tag, #"\000"), String.substring (s, lo, hi - lo))
+
   (* ------------------------------------------------------------------ *)
   (* Body parsers, one per message layout.                              *)
   (* ------------------------------------------------------------------ *)
@@ -378,6 +382,11 @@ struct
   fun pKeyData r =
     let val pid = getI32 r in BackendKeyData { pid = pid, key = getI32 r } end
 
+  (* Protocol 3.2 allows keys longer than the 4 bytes `key` can hold; hand such
+     a message over whole. *)
+  fun keyData (frame as { lo, hi, ... } : frame) =
+    if hi - lo > 8 then unknown frame else parse frame pKeyData
+
   fun pField r : fieldDesc =
     let
       val name = getCStr r
@@ -410,9 +419,6 @@ struct
       else unknown frame
     end
 
-  and unknown ({ tag, s, lo, hi } : frame) =
-    Unknown (Option.getOpt (tag, #"\000"), String.substring (s, lo, hi - lo))
-
   (* A `p` body that is one string is a password; anything else is a SASL or
      GSS response, which this codec does not model. *)
   fun passwordMessage frame =
@@ -437,7 +443,7 @@ struct
     case tag of
         #"R" => parse frame pAuth
       | #"S" => parse frame pParameterStatus
-      | #"K" => parse frame pKeyData
+      | #"K" => keyData frame
       | #"T" => parse frame pRowDescription
       | #"D" => parse frame pDataRow
       | #"C" => parse frame (CommandComplete o getCStr)
@@ -450,11 +456,22 @@ struct
       | #"N" => parse frame (NoticeResponse o pNotice)
       | _    => unknown frame
 
+  (* An Execute with a large row limit can have the shape of an ErrorResponse,
+     but not with letters as field codes, which are all that servers send. *)
+  fun errorOrExecute frame =
+    let
+      val fields = parse frame pNotice
+    in
+      if List.all (fn (c, _) => Char.isAlpha c) fields then ErrorResponse fields
+      else parse frame pExecute handle Malformed _ => ErrorResponse fields
+    end
+    handle Malformed _ => parse frame pExecute
+
   (* `decode` is not told who sent the bytes, so for a type byte used by both
      sides it goes by the shape of the body. *)
   fun eitherBody tag (frame as { lo, hi, ... } : frame) =
     case tag of
-        #"E" => (backendBody tag frame handle Malformed _ => frontendBody tag frame)
+        #"E" => errorOrExecute frame
       | #"D" => (frontendBody tag frame handle Malformed _ => backendBody tag frame)
       | #"S" => if hi = lo then Sync else backendBody tag frame
       | #"H" => if hi = lo then Flush else unknown frame
@@ -595,7 +612,8 @@ struct
           SOME { portal = portal, statement = statement, paramFormats = [],
                  params = params, resultFormats = [] }
       | Unknown (#"B", raw) =>
-          SOME (parse { tag = SOME #"B", s = raw, lo = 0, hi = String.size raw } pBind)
+          (SOME (parse { tag = SOME #"B", s = raw, lo = 0, hi = String.size raw } pBind)
+           handle Malformed _ => NONE)
       | _ => NONE
 
   fun startup { user, database } =

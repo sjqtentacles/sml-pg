@@ -124,7 +124,7 @@ sig
 
      Some type bytes are used by both sides, and `decode` is not told who sent
      the bytes. It guesses from the shape of the body: `E` is an ErrorResponse if
-     it parses as one, else Execute; `D` is Describe if it parses as one, else
+     it parses as one with letters for field codes, else Execute; `D` is Describe if it parses as one, else
      DataRow; `S` and `H` are Sync and Flush when empty; `C` is always
      CommandComplete, even for a client's Close. Use `decodeFrom` when the
      sender is known.
@@ -140,6 +140,7 @@ sig
   (* Like `decode` and `decodeAll` for bytes sent by the given side: the type
      byte alone selects the message, with no guessing. Types that side does not
      send, or that are not modelled (Close, COPY, SASL), come back as Unknown.
+     So does a BackendKeyData whose key is longer than 4 bytes (protocol 3.2).
      Never returns StartupMessage. Every invalid frame raises Malformed. *)
   val decodeFrom    : side -> string -> (message * int) option
   val decodeAllFrom : side -> string -> message list * int
@@ -160,7 +161,8 @@ sig
      as Unknown (#"B", body), which is also how it is decoded. *)
   val bindWithFormats : bindRequest -> message
 
-  (* The contents of either representation of a Bind; NONE for other messages. *)
+  (* The contents of either representation of a Bind; NONE for other messages
+     and for an Unknown (#"B", body) whose body is not a Bind. *)
   val bindFormats : message -> bindRequest option
 
   (* Convenience: build a StartupMessage parameter list with at least `user`
