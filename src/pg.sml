@@ -8,8 +8,9 @@
 
    We build bodies with the vendored Buffer (no O(n^2) concatenation) and frame
    them with a 1-byte type code plus an Int32 length that counts itself + body
-   (but not the type byte). Decoding mirrors this exactly and is total: it
-   returns NONE on truncation so a caller can stream messages out of a buffer. *)
+   (but not the type byte). Decoding mirrors this exactly: it returns NONE on
+   truncation, so a caller can stream messages out of a buffer, and raises
+   Malformed when a complete frame does not have the layout of its message. *)
 
 structure Pg :> PG =
 struct
@@ -56,6 +57,24 @@ struct
     | NoticeResponse of noticeFields
     | Unknown of char * string
 
+  datatype side = Frontend | Backend
+
+  datatype startupPacket =
+      Startup of { major : int, minor : int, params : (string * string) list }
+    | SSLRequest
+    | GSSENCRequest
+    | CancelRequest of { pid : int, key : string }
+
+  type bindRequest =
+    { portal        : string
+    , statement     : string
+    , paramFormats  : int list
+    , params        : string option list
+    , resultFormats : int list }
+
+  exception Malformed of { tag : char option, reason : string }
+  exception Encode of string
+
   val protocolVersion = 196608  (* 3 << 16 *)
 
   (* ------------------------------------------------------------------ *)
@@ -78,7 +97,24 @@ struct
       Buffer.addChar buf (b 0w8); Buffer.addChar buf (b 0w0)
     end
 
-  fun putCStr buf s = (Buffer.addString buf s; Buffer.addChar buf #"\000")
+  (* n outside the signed 16-bit range would be silently wrapped *)
+  fun putI16 buf n =
+    if n < ~32768 orelse n > 32767 then raise Encode "value does not fit in 16 bits"
+    else put16 buf n
+
+  (* element counts are unsigned *)
+  fun putCount buf xs =
+    let val n = List.length xs in
+      if n > 65535 then raise Encode "more than 65535 elements" else put16 buf n
+    end
+
+  (* a NUL inside the string would end it early and change the message *)
+  fun putCStr buf s =
+    if Char.contains s #"\000" then raise Encode "NUL inside a string"
+    else (Buffer.addString buf s; Buffer.addChar buf #"\000")
+
+  fun putValue buf NONE = put32 buf ~1
+    | putValue buf (SOME v) = (put32 buf (String.size v); Buffer.addString buf v)
 
   (* ------------------------------------------------------------------ *)
   (* Body builders (the part after type byte + length).                 *)
@@ -88,39 +124,59 @@ struct
       case ar of
           AuthOk                  => put32 b 0
         | AuthCleartextPassword   => put32 b 3
-        | AuthMD5Password salt    => (put32 b 5; Buffer.addString b salt)
+        | AuthMD5Password salt    =>
+            if String.size salt <> 4 then raise Encode "MD5 salt is not 4 bytes"
+            else (put32 b 5; Buffer.addString b salt)
         | AuthOther (code, raw)   => (put32 b code; Buffer.addString b raw))
 
   fun noticeBody fields =
     Buffer.build (fn b =>
-      (List.app (fn (c, v) => (Buffer.addChar b c; putCStr b v)) fields;
+      (List.app
+         (fn (#"\000", _) => raise Encode "NUL notice field code"
+           | (c, v) => (Buffer.addChar b c; putCStr b v))
+         fields;
        Buffer.addChar b #"\000"))
+
+  fun putParams b params =
+    (List.app
+       (fn ("", _) => raise Encode "empty startup parameter name"
+         | (k, v) => (putCStr b k; putCStr b v))
+       params;
+     Buffer.addChar b #"\000")
+
+  fun putBind b ({ portal, statement, paramFormats, params, resultFormats } : bindRequest) =
+    let
+      val nFmt = List.length paramFormats
+      val () =
+        if nFmt <= 1 orelse nFmt = List.length params then ()
+        else raise Encode "Bind: need 0, 1 or one format per parameter"
+    in
+      putCStr b portal; putCStr b statement;
+      putCount b paramFormats; List.app (putI16 b) paramFormats;
+      putCount b params; List.app (putValue b) params;
+      putCount b resultFormats; List.app (putI16 b) resultFormats
+    end
 
   fun bodyOf msg =
     case msg of
         StartupMessage params =>
           Buffer.build (fn b =>
-            (put32 b protocolVersion;
-             List.app (fn (k, v) => (putCStr b k; putCStr b v)) params;
-             Buffer.addChar b #"\000"))
+            (put32 b protocolVersion; putParams b params))
       | PasswordMessage p => Buffer.build (fn b => putCStr b p)
       | Query q           => Buffer.build (fn b => putCStr b q)
       | Parse { name, query, paramTypes } =>
           Buffer.build (fn b =>
             (putCStr b name; putCStr b query;
-             put16 b (List.length paramTypes);
+             putCount b paramTypes;
              List.app (fn t => put32 b t) paramTypes))
       | Bind { portal, statement, params } =>
           Buffer.build (fn b =>
-            (putCStr b portal; putCStr b statement;
-             put16 b 0;                       (* parameter format codes: none = all text *)
-             put16 b (List.length params);
-             List.app (fn NONE => put32 b ~1
-                        | SOME v => (put32 b (String.size v); Buffer.addString b v))
-                      params;
-             put16 b 0))                       (* result format codes: none = all text *)
+            putBind b { portal = portal, statement = statement, params = params,
+                        paramFormats = [], resultFormats = [] })  (* none = all text *)
       | Describe { kind, name } =>
-          Buffer.build (fn b => (Buffer.addChar b kind; putCStr b name))
+          if kind <> #"S" andalso kind <> #"P"
+          then raise Encode "Describe: kind is neither S nor P"
+          else Buffer.build (fn b => (Buffer.addChar b kind; putCStr b name))
       | Execute { portal, maxRows } =>
           Buffer.build (fn b => (putCStr b portal; put32 b maxRows))
       | Sync      => ""
@@ -131,18 +187,15 @@ struct
       | BackendKeyData { pid, key } => Buffer.build (fn b => (put32 b pid; put32 b key))
       | RowDescription fields =>
           Buffer.build (fn b =>
-            (put16 b (List.length fields);
+            (putCount b fields;
              List.app (fn (fd : fieldDesc) =>
                (putCStr b (#name fd); put32 b (#tableOid fd);
-                put16 b (#columnAttr fd); put32 b (#typeOid fd);
-                put16 b (#typeSize fd); put32 b (#typeMod fd);
-                put16 b (#formatCode fd))) fields))
+                putI16 b (#columnAttr fd); put32 b (#typeOid fd);
+                putI16 b (#typeSize fd); put32 b (#typeMod fd);
+                putI16 b (#formatCode fd))) fields))
       | DataRow cols =>
           Buffer.build (fn b =>
-            (put16 b (List.length cols);
-             List.app (fn NONE => put32 b ~1
-                        | SOME v => (put32 b (String.size v); Buffer.addString b v))
-                      cols))
+            (putCount b cols; List.app (putValue b) cols))
       | CommandComplete tag => Buffer.build (fn b => putCStr b tag)
       | EmptyQueryResponse  => ""
       | ReadyForQuery st    => String.str st
@@ -151,6 +204,7 @@ struct
       | NoData              => ""
       | ErrorResponse fs    => noticeBody fs
       | NoticeResponse fs   => noticeBody fs
+      | Unknown (#"\000", _) => raise Encode "NUL type byte"
       | Unknown (_, raw)    => raw
 
   (* The leading type byte, or NONE for the untagged StartupMessage. *)
@@ -193,241 +247,356 @@ struct
     end
 
   (* ------------------------------------------------------------------ *)
-  (* Decoding helpers over a string + offset.                           *)
+  (* Decoding: a reader over one frame body.                            *)
   (* ------------------------------------------------------------------ *)
-  fun get32 (s, off) =
+  (* The body of one frame is s[lo..hi).  Every read checks `hi`, so a short
+     body can neither run off the buffer nor eat into the next message. *)
+  type frame = { tag : char option, s : string, lo : int, hi : int }
+  type reader = { tag : char option, s : string, pos : int ref, hi : int }
+
+  fun malformed tag reason = raise Malformed { tag = tag, reason = reason }
+
+  (* Consume n bytes, returning the offset of the first. *)
+  fun take ({ tag, pos, hi, ... } : reader) n =
+    let val p = !pos in
+      if hi - p < n then malformed tag "body too short"
+      else (pos := p + n; p)
+    end
+
+  fun atEnd ({ pos, hi, ... } : reader) = !pos >= hi
+  fun byteAt ({ s, ... } : reader) i = Char.ord (String.sub (s, i))
+
+  fun getChar (r : reader) = String.sub (#s r, take r 1)
+
+  fun getU16 r =
+    let val p = take r 2 in byteAt r p * 256 + byteAt r (p + 1) end
+
+  fun getI16 r =
+    let val v = getU16 r in if v >= 32768 then v - 65536 else v end
+
+  fun getI32 r =
     let
-      fun byte j = Word32.fromInt (Char.ord (String.sub (s, off + j)))
+      val p = take r 4
+      fun byte j = Word32.fromInt (byteAt r (p + j))
       val w = Word32.orb (Word32.<< (byte 0, 0w24),
               Word32.orb (Word32.<< (byte 1, 0w16),
               Word32.orb (Word32.<< (byte 2, 0w8), byte 3)))
-      (* interpret as signed 32-bit *)
-      val n = Word32.toIntX w
-    in n end
+    in Word32.toIntX w end
 
-  fun get16 (s, off) =
-    let
-      val hi = Char.ord (String.sub (s, off))
-      val lo = Char.ord (String.sub (s, off + 1))
-      val v = hi * 256 + lo
-    in if v >= 32768 then v - 65536 else v end
+  fun getBytes (r : reader) n = String.substring (#s r, take r n, n)
+  fun getRest (r : reader) = getBytes r (#hi r - !(#pos r))
 
-  (* Read a NUL-terminated string starting at off within s[..hi). Returns
-     (string, offset just past the NUL). Raises Subscript if no NUL before hi. *)
-  fun getCStr (s, off, hi) =
+  fun getCStr (r as { tag, s, pos, hi } : reader) =
     let
-      fun scan i = if i >= hi then raise Subscript
-                   else if String.sub (s, i) = #"\000" then i
-                   else scan (i + 1)
-      val nul = scan off
-    in (String.substring (s, off, nul - off), nul + 1) end
+      fun scan i =
+        if i >= hi then malformed tag "unterminated string"
+        else if String.sub (s, i) = #"\000" then i
+        else scan (i + 1)
+      val v = getBytes r (scan (!pos) - !pos)
+    in ignore (take r 1); v end
 
-  (* Parse a body (a substring s[lo..hi)) given the type byte into a message. *)
-  fun parseBody (tb : char option, s, lo, hi) =
+  (* n items, left to right *)
+  fun getMany r n item =
+    let fun go (i, acc) = if i >= n then List.rev acc else go (i + 1, item r :: acc)
+    in go (0, []) end
+
+  (* items up to a terminating zero byte *)
+  fun getUntilNul (r : reader) item =
     let
-      val bodyLen = hi - lo
-      fun bodyStr () = String.substring (s, lo, bodyLen)
-    in
-      case tb of
-          NONE =>
-            (* StartupMessage: Int32 version then key/value cstrings, zero-terminated *)
-            let
-              fun loop (off, acc) =
-                if off >= hi then List.rev acc
-                else if String.sub (s, off) = #"\000" then List.rev acc
-                else
-                  let val (k, o1) = getCStr (s, off, hi)
-                      val (v, o2) = getCStr (s, o1, hi)
-                  in loop (o2, (k, v) :: acc) end
-            in StartupMessage (loop (lo + 4, [])) end
-        | SOME #"Q" => let val (q, _) = getCStr (s, lo, hi) in Query q end
-        | SOME #"p" => let val (p, _) = getCStr (s, lo, hi) in PasswordMessage p end
-        | SOME #"P" =>
-            let
-              val (name, o1) = getCStr (s, lo, hi)
-              val (query, o2) = getCStr (s, o1, hi)
-              val nParams = get16 (s, o2)
-              fun rd (i, off, acc) =
-                if i >= nParams then List.rev acc
-                else rd (i + 1, off + 4, get32 (s, off) :: acc)
-            in Parse { name = name, query = query, paramTypes = rd (0, o2 + 2, []) } end
-        | SOME #"B" =>
-            let
-              val (portal, o1) = getCStr (s, lo, hi)
-              val (stmt, o2)   = getCStr (s, o1, hi)
-              val nFmt = get16 (s, o2)
-              val o3 = o2 + 2 + 2 * nFmt
-              val nParams = get16 (s, o3)
-              fun rd (i, off, acc) =
-                if i >= nParams then (List.rev acc, off)
-                else
-                  let val len = get32 (s, off) in
-                    if len < 0 then rd (i + 1, off + 4, NONE :: acc)
-                    else rd (i + 1, off + 4 + len,
-                             SOME (String.substring (s, off + 4, len)) :: acc)
-                  end
-              val (params, _) = rd (0, o3 + 2, [])
-            in Bind { portal = portal, statement = stmt, params = params } end
-        | SOME #"E" =>
-            (* Ambiguous type byte: frontend Execute vs backend ErrorResponse.
-               Disambiguate by structure: Execute is cstring + Int32 (so the
-               body ends exactly one cstring + 4 bytes); ErrorResponse is a
-               sequence of (byte, cstring) pairs ending with a zero byte. We
-               try Execute first and fall back to ErrorResponse. *)
-            (let
-               val (portal, o1) = getCStr (s, lo, hi)
-             in
-               if o1 + 4 = hi then
-                 Execute { portal = portal, maxRows = get32 (s, o1) }
-               else raise Subscript
-             end
-             handle _ =>
-               let
-                 fun loop (off, acc) =
-                   if off >= hi then List.rev acc
-                   else if String.sub (s, off) = #"\000" then List.rev acc
-                   else
-                     let val c = String.sub (s, off)
-                         val (v, o1) = getCStr (s, off + 1, hi)
-                     in loop (o1, (c, v) :: acc) end
-               in ErrorResponse (loop (lo, [])) end)
-        | SOME #"D" =>
-            (* Ambiguous: frontend Describe (kind char + cstring) vs backend
-               DataRow (Int16 count + columns). Describe bodies are tiny and
-               start with #"S" or #"P"; DataRow starts with a 2-byte count.
-               Try Describe shape first. *)
-            (let
-               val kind = String.sub (s, lo)
-             in
-               if (kind = #"S" orelse kind = #"P") then
-                 let val (nm, o1) = getCStr (s, lo + 1, hi)
-                 in if o1 = hi then Describe { kind = kind, name = nm }
-                    else raise Subscript end
-               else raise Subscript
-             end
-             handle _ =>
-               let
-                 val nCols = get16 (s, lo)
-                 fun rd (i, off, acc) =
-                   if i >= nCols then List.rev acc
-                   else
-                     let val len = get32 (s, off) in
-                       if len < 0 then rd (i + 1, off + 4, NONE :: acc)
-                       else rd (i + 1, off + 4 + len,
-                                SOME (String.substring (s, off + 4, len)) :: acc)
-                     end
-               in DataRow (rd (0, lo + 2, [])) end)
-        | SOME #"S" =>
-            (* Ambiguous: frontend Sync (empty body) vs backend ParameterStatus
-               (two cstrings). Empty body => Sync. *)
-            if bodyLen = 0 then Sync
-            else
-              let val (k, o1) = getCStr (s, lo, hi)
-                  val (v, _)  = getCStr (s, o1, hi)
-              in ParameterStatus (k, v) end
-        | SOME #"H" => Flush
-        | SOME #"X" => Terminate
-        | SOME #"R" =>
-            let
-              val code = get32 (s, lo)
-              val rest = if hi > lo + 4
-                         then String.substring (s, lo + 4, hi - lo - 4) else ""
-            in
-              Authentication
-                (case code of
-                     0 => AuthOk
-                   | 3 => AuthCleartextPassword
-                   | 5 => AuthMD5Password rest
-                   | _ => AuthOther (code, rest))
-            end
-        | SOME #"K" =>
-            BackendKeyData { pid = get32 (s, lo), key = get32 (s, lo + 4) }
-        | SOME #"T" =>
-            let
-              val n = get16 (s, lo)
-              fun rd (i, off, acc) =
-                if i >= n then List.rev acc
-                else
-                  let
-                    val (name, o1) = getCStr (s, off, hi)
-                    val tableOid = get32 (s, o1)
-                    val columnAttr = get16 (s, o1 + 4)
-                    val typeOid = get32 (s, o1 + 6)
-                    val typeSize = get16 (s, o1 + 10)
-                    val typeMod = get32 (s, o1 + 12)
-                    val formatCode = get16 (s, o1 + 16)
-                    val fd = { name = name, tableOid = tableOid, columnAttr = columnAttr
-                             , typeOid = typeOid, typeSize = typeSize, typeMod = typeMod
-                             , formatCode = formatCode }
-                  in rd (i + 1, o1 + 18, fd :: acc) end
-            in RowDescription (rd (0, lo + 2, [])) end
-        | SOME #"C" => let val (tag, _) = getCStr (s, lo, hi) in CommandComplete tag end
-        | SOME #"I" => EmptyQueryResponse
-        | SOME #"Z" => ReadyForQuery (String.sub (s, lo))
-        | SOME #"1" => ParseComplete
-        | SOME #"2" => BindComplete
-        | SOME #"n" => NoData
-        | SOME #"N" =>
-            let
-              fun loop (off, acc) =
-                if off >= hi then List.rev acc
-                else if String.sub (s, off) = #"\000" then List.rev acc
-                else
-                  let val c = String.sub (s, off)
-                      val (v, o1) = getCStr (s, off + 1, hi)
-                  in loop (o1, (c, v) :: acc) end
-            in NoticeResponse (loop (lo, [])) end
-        | SOME c => Unknown (c, bodyStr ())
+      fun go acc =
+        if atEnd r then malformed (#tag r) "missing list terminator"
+        else if byteAt r (!(#pos r)) = 0 then (ignore (take r 1); List.rev acc)
+        else go (item r :: acc)
+    in go [] end
+
+  (* Int32 length + bytes; length -1 is NULL *)
+  fun getValue (r : reader) =
+    let val len = getI32 r in
+      if len = ~1 then NONE
+      else if len < 0 then malformed (#tag r) "negative value length"
+      else SOME (getBytes r len)
     end
 
-  fun decode s =
-    let val n = String.size s in
-      if n = 0 then NONE
-      else
+  (* Run a body parser over a whole frame; it must consume every byte. *)
+  fun parse ({ tag, s, lo, hi } : frame) p =
+    let
+      val r = { tag = tag, s = s, pos = ref lo, hi = hi }
+      val v = p r
+    in
+      if atEnd r then v else malformed tag "trailing bytes in body"
+    end
+
+  (* ------------------------------------------------------------------ *)
+  (* Body parsers, one per message layout.                              *)
+  (* ------------------------------------------------------------------ *)
+  fun pParse r =
+    let
+      val name = getCStr r
+      val query = getCStr r
+      val n = getU16 r
+    in Parse { name = name, query = query, paramTypes = getMany r n getI32 } end
+
+  fun pBind r =
+    let
+      val portal = getCStr r
+      val statement = getCStr r
+      val nFmt = getU16 r
+      val paramFormats = getMany r nFmt getI16
+      val nParams = getU16 r
+      val params = getMany r nParams getValue
+      val nRes = getU16 r
+      val resultFormats = getMany r nRes getI16
+    in
+      { portal = portal, statement = statement, paramFormats = paramFormats,
+        params = params, resultFormats = resultFormats }
+    end
+
+  fun pDescribe (r : reader) =
+    let
+      val kind = getChar r
+      val () = if kind = #"S" orelse kind = #"P" then ()
+               else malformed (#tag r) "kind is neither S nor P"
+    in Describe { kind = kind, name = getCStr r } end
+
+  fun pExecute r =
+    let val portal = getCStr r
+    in Execute { portal = portal, maxRows = getI32 r } end
+
+  fun pAuth r =
+    let val code = getI32 r in
+      Authentication
+        (case code of
+             0 => AuthOk
+           | 3 => AuthCleartextPassword
+           | 5 => AuthMD5Password (getBytes r 4)
+           | _ => AuthOther (code, getRest r))
+    end
+
+  fun pParameterStatus r =
+    let val k = getCStr r in ParameterStatus (k, getCStr r) end
+
+  fun pKeyData r =
+    let val pid = getI32 r in BackendKeyData { pid = pid, key = getI32 r } end
+
+  fun pField r : fieldDesc =
+    let
+      val name = getCStr r
+      val tableOid = getI32 r
+      val columnAttr = getI16 r
+      val typeOid = getI32 r
+      val typeSize = getI16 r
+      val typeMod = getI32 r
+      val formatCode = getI16 r
+    in
+      { name = name, tableOid = tableOid, columnAttr = columnAttr
+      , typeOid = typeOid, typeSize = typeSize, typeMod = typeMod
+      , formatCode = formatCode }
+    end
+
+  fun pRowDescription r = RowDescription (getMany r (getU16 r) pField)
+  fun pDataRow r = DataRow (getMany r (getU16 r) getValue)
+
+  fun pNotice r = getUntilNul r (fn r => let val c = getChar r in (c, getCStr r) end)
+
+  (* A Bind that asks for a non-text format does not fit the `Bind`
+     constructor; hand it over whole rather than drop the formats. *)
+  fun bindMessage frame =
+    let
+      val { portal, statement, paramFormats, params, resultFormats } = parse frame pBind
+      val allText = List.all (fn f => f = 0)
+    in
+      if allText paramFormats andalso allText resultFormats
+      then Bind { portal = portal, statement = statement, params = params }
+      else unknown frame
+    end
+
+  and unknown ({ tag, s, lo, hi } : frame) =
+    Unknown (Option.getOpt (tag, #"\000"), String.substring (s, lo, hi - lo))
+
+  (* A `p` body that is one string is a password; anything else is a SASL or
+     GSS response, which this codec does not model. *)
+  fun passwordMessage frame =
+    parse frame (PasswordMessage o getCStr) handle Malformed _ => unknown frame
+
+  fun empty msg frame = parse frame (fn _ => msg)
+
+  fun frontendBody tag frame =
+    case tag of
+        #"Q" => parse frame (Query o getCStr)
+      | #"p" => passwordMessage frame
+      | #"P" => parse frame pParse
+      | #"B" => bindMessage frame
+      | #"D" => parse frame pDescribe
+      | #"E" => parse frame pExecute
+      | #"S" => empty Sync frame
+      | #"H" => empty Flush frame
+      | #"X" => empty Terminate frame
+      | _    => unknown frame
+
+  fun backendBody tag frame =
+    case tag of
+        #"R" => parse frame pAuth
+      | #"S" => parse frame pParameterStatus
+      | #"K" => parse frame pKeyData
+      | #"T" => parse frame pRowDescription
+      | #"D" => parse frame pDataRow
+      | #"C" => parse frame (CommandComplete o getCStr)
+      | #"I" => empty EmptyQueryResponse frame
+      | #"Z" => parse frame (ReadyForQuery o getChar)
+      | #"1" => empty ParseComplete frame
+      | #"2" => empty BindComplete frame
+      | #"n" => empty NoData frame
+      | #"E" => parse frame (ErrorResponse o pNotice)
+      | #"N" => parse frame (NoticeResponse o pNotice)
+      | _    => unknown frame
+
+  (* `decode` is not told who sent the bytes, so for a type byte used by both
+     sides it goes by the shape of the body. *)
+  fun eitherBody tag (frame as { lo, hi, ... } : frame) =
+    case tag of
+        #"E" => (backendBody tag frame handle Malformed _ => frontendBody tag frame)
+      | #"D" => (frontendBody tag frame handle Malformed _ => backendBody tag frame)
+      | #"S" => if hi = lo then Sync else backendBody tag frame
+      | #"H" => if hi = lo then Flush else unknown frame
+      | _ =>
+          if Char.contains "QpPBX" tag then frontendBody tag frame
+          else backendBody tag frame
+
+  (* ------------------------------------------------------------------ *)
+  (* Untagged packets that open a connection.                           *)
+  (* ------------------------------------------------------------------ *)
+  (* These three codes sit where the protocol version would be. *)
+  val requestMajor = 1234
+  val cancelMinor = 5678
+  val sslMinor = 5679
+  val gssMinor = 5680
+
+  fun pStartup r =
+    let
+      val major = getU16 r
+      val minor = getU16 r
+    in
+      if major <> requestMajor then
+        Startup { major = major, minor = minor,
+                  params = getUntilNul r (fn r => let val k = getCStr r in (k, getCStr r) end) }
+      else if minor = sslMinor then SSLRequest
+      else if minor = gssMinor then GSSENCRequest
+      else if minor = cancelMinor then
         let
-          (* Detect untagged StartupMessage: first byte cannot be a printable
-             type code AND the first Int32 (the length) is plausible while the
-             following Int32 equals the protocol version. We rely on the simpler
-             rule used in practice: if there are >= 8 bytes and bytes[4..7] form
-             the protocol version, treat it as a StartupMessage. Otherwise a
-             leading type byte is present. *)
-          val looksStartup =
-            n >= 8 andalso get32 (s, 4) = protocolVersion
+          val pid = getI32 r
+          val key = getRest r
         in
-          if looksStartup then
-            (if n < 4 then NONE
-             else
-               let val len = get32 (s, 0) in
-                 if len < 8 orelse n < len then NONE
-                 else SOME (parseBody (NONE, s, 4, len), len)
-               end)
-          else
-            (* Tagged message: type byte + Int32 length + body. *)
-            if n < 5 then NONE
-            else
-              let
-                val tb  = String.sub (s, 0)
-                val len = get32 (s, 1)   (* counts itself + body, not type byte *)
-              in
-                if len < 4 then raise Fail "Pg.decode: length field < 4"
-                else
-                  let val total = 1 + len in
-                    if n < total then NONE
-                    else SOME (parseBody (SOME tb, s, 5, 1 + len), total)
-                  end
-              end
+          if String.size key < 4 then malformed NONE "cancel key too short"
+          else CancelRequest { pid = pid, key = key }
+        end
+      else malformed NONE "unknown request code"
+    end
+
+  fun decodeStartup s =
+    let val n = String.size s in
+      if n < 4 then NONE
+      else
+        let val len = getI32 { tag = NONE, s = s, pos = ref 0, hi = 4 } in
+          if len < 8 then malformed NONE "length field < 8"
+          else if n < len then NONE
+          else SOME (parse { tag = NONE, s = s, lo = 4, hi = len } pStartup, len)
         end
     end
 
-  fun decodeAll s =
+  fun encodeStartup packet =
+    let
+      fun u16 b n =
+        if n < 0 orelse n > 65535 then raise Encode "protocol version out of range"
+        else put16 b n
+      fun code b (major, minor) = (u16 b major; u16 b minor)
+      val body =
+        Buffer.build (fn b =>
+          case packet of
+              Startup { major, minor, params } =>
+                if major = requestMajor then raise Encode "protocol version out of range"
+                else (code b (major, minor); putParams b params)
+            | SSLRequest => code b (requestMajor, sslMinor)
+            | GSSENCRequest => code b (requestMajor, gssMinor)
+            | CancelRequest { pid, key } =>
+                if String.size key < 4 then raise Encode "cancel key too short"
+                else (code b (requestMajor, cancelMinor); put32 b pid;
+                      Buffer.addString b key))
+    in
+      Buffer.build (fn b => (put32 b (4 + String.size body); Buffer.addString b body))
+    end
+
+  (* ------------------------------------------------------------------ *)
+  (* Framing.                                                           *)
+  (* ------------------------------------------------------------------ *)
+  (* One tagged message from the front of s.  `len` counts itself + body but not
+     the type byte; it is compared without adding to it, since it may be the
+     largest int. *)
+  fun decodeTagged { body, maxFrame, shortLength } s =
+    let val n = String.size s in
+      if n < 5 then NONE
+      else
+        let
+          val tag = String.sub (s, 0)
+          val len = getI32 { tag = SOME tag, s = s, pos = ref 1, hi = 5 }
+          val tooLong = case maxFrame of NONE => false | SOME m => len >= m
+        in
+          if len < 4 then raise shortLength tag
+          else if tooLong then malformed (SOME tag) "frame longer than maxFrame"
+          else if n - 1 < len then NONE
+          else SOME (body tag { tag = SOME tag, s = s, lo = 5, hi = 1 + len }, 1 + len)
+        end
+    end
+
+  fun decodeSide (side, maxFrame) =
+    decodeTagged
+      { body = case side of Frontend => frontendBody | Backend => backendBody
+      , maxFrame = maxFrame
+      , shortLength = fn tag => Malformed { tag = SOME tag, reason = "length field < 4" } }
+
+  fun decodeFrom side = decodeSide (side, NONE)
+  fun decodeWith { side, maxFrame } = decodeSide (side, SOME maxFrame)
+
+  (* No type byte is NUL, and the length of a startup packet is far below 2^24,
+     so the first byte alone tells an untagged packet from a tagged message. *)
+  fun decode s =
+    if String.size s > 0 andalso String.sub (s, 0) = #"\000" then
+      case decodeStartup s of
+          NONE => NONE
+        | SOME (Startup { major = 3, minor = 0, params }, used) =>
+            SOME (StartupMessage params, used)
+        | SOME _ => malformed NONE "not a 3.0 startup message: use decodeStartup"
+    else
+      decodeTagged
+        { body = eitherBody
+        , maxFrame = NONE
+        , shortLength = fn _ => Fail "Pg.decode: length field < 4" } s
+
+  fun decodeAllBy decodeOne s =
     let
       fun loop (off, acc) =
         if off >= String.size s then (List.rev acc, 0)
         else
-          case decode (String.extract (s, off, NONE)) of
+          case decodeOne (String.extract (s, off, NONE)) of
               NONE => (List.rev acc, String.size s - off)
             | SOME (m, used) => loop (off + used, m :: acc)
     in loop (0, []) end
+
+  fun decodeAll s = decodeAllBy decode s
+  fun decodeAllFrom side = decodeAllBy (decodeFrom side)
+
+  (* ------------------------------------------------------------------ *)
+  (* Bind with format codes.                                            *)
+  (* ------------------------------------------------------------------ *)
+  fun bindWithFormats bind = Unknown (#"B", Buffer.build (fn b => putBind b bind))
+
+  fun bindFormats msg =
+    case msg of
+        Bind { portal, statement, params } =>
+          SOME { portal = portal, statement = statement, paramFormats = [],
+                 params = params, resultFormats = [] }
+      | Unknown (#"B", raw) =>
+          SOME (parse { tag = SOME #"B", s = raw, lo = 0, hi = String.size raw } pBind)
+      | _ => NONE
 
   fun startup { user, database } =
     StartupMessage
