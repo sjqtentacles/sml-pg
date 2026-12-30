@@ -70,6 +70,10 @@ Backend: `Authentication` (`AuthOk` / `AuthCleartextPassword` /
 Plus `Unknown of char * string` as an escape hatch for any type byte not
 modelled above (carrying the raw body), so unknown frames never crash a decode.
 
+A complete frame whose body does not match its message layout raises
+`Malformed`. `encode` raises `Encode` for a value that would corrupt the
+message, such as a NUL inside a user name.
+
 ## API
 
 ```sml
@@ -77,6 +81,13 @@ val protocolVersion : int                          (* 196608 *)
 val encode    : message -> string
 val decode    : string -> (message * int) option   (* msg + bytes consumed; NONE if truncated *)
 val decodeAll : string -> message list * int        (* all complete msgs + trailing byte count *)
+val decodeFrom    : side -> string -> (message * int) option   (* Frontend / Backend *)
+val decodeAllFrom : side -> string -> message list * int
+val decodeWith    : { side : side, maxFrame : int } -> string -> (message * int) option
+val encodeStartup : startupPacket -> string        (* Startup, SSLRequest, GSSENCRequest, CancelRequest *)
+val decodeStartup : string -> (startupPacket * int) option
+val bindWithFormats : bindRequest -> message       (* Bind with binary parameters / results *)
+val bindFormats     : message -> bindRequest option
 val startup   : { user : string, database : string option } -> message
 val noticeField : noticeFields -> char -> string option
 val md5Password : { user : string, password : string, salt : string } -> string
@@ -85,10 +96,21 @@ val md5Password : { user : string, password : string, salt : string } -> string
 ### Type-byte ambiguities
 
 A few type bytes are shared between a frontend and a backend message (`E` =
-Execute / ErrorResponse, `D` = Describe / DataRow, `S` = Sync / ParameterStatus).
-`decode` disambiguates by body structure (e.g. an empty body for `S` is `Sync`;
-`E` is tried as `Execute` first and falls back to `ErrorResponse`). This is
-unambiguous in practice because a given peer only ever sends one side's set.
+Execute / ErrorResponse, `D` = Describe / DataRow, `S` = Sync / ParameterStatus,
+`H` = Flush / CopyOutResponse, `C` = Close / CommandComplete). A given peer only
+ever sends one side's set, so say which with `decodeFrom Frontend` (bytes from a
+client) or `decodeFrom Backend` (bytes from a server); nothing is guessed then.
+
+`decode` does not know the sender and goes by body structure: an empty `S` or `H`
+is `Sync` or `Flush`, `E` is tried as `ErrorResponse` first and then as `Execute`,
+`D` as `Describe` and then as `DataRow`, and `C` is always `CommandComplete`.
+
+### Binary parameters and results
+
+The `Bind` constructor means text format throughout. `bindWithFormats` builds a
+Bind with format codes, represented as `Unknown (#"B", body)`; a decoded Bind
+that asks for a non-text format has the same representation, and `bindFormats`
+reads either one.
 
 ## Example
 
@@ -122,7 +144,8 @@ decodes them back (output is byte-identical under MLton and Poly/ML):
 
 ## Scope and limitations
 
-- **No I/O / TLS**: pure codec only; bring your own socket and `SSLRequest`/TLS.
+- **No I/O / TLS**: pure codec only (`SSLRequest` is encoded and decoded); bring
+  your own socket and TLS.
 - **Column values are raw bytes**: `RowDescription` carries type OIDs but
   `DataRow` columns are opaque `string option` (NONE = SQL NULL). Decoding
   Postgres types (int4, text, timestamps, …) into ML values is left to callers.

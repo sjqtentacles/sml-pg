@@ -172,6 +172,172 @@ struct
           | _ => check "noticeField" false
       val () = checkRaises "md5Password out of scope"
                  (fn () => P.md5Password { user = "u", password = "p", salt = "salt" })
+
+      (* ---- 8. bodies stay inside their frame ----------------------- *)
+      val () = section "malformed bodies"
+      fun malformed name s =
+        check name ((ignore (P.decode s); false) handle P.Malformed _ => true | _ => false)
+      (* a frame with an arbitrary body *)
+      fun frame (t, body) = P.encode (P.Unknown (t, body))
+      val ready = P.encode (P.ReadyForQuery #"I")
+      val () = malformed "Z with empty body" "Z\000\000\000\004"
+      val () = malformed "Z with empty body, more bytes behind"
+                 ("Z\000\000\000\004" ^ P.encode (P.Query "SELECT 1"))
+      val () = malformed "D value longer than the frame"
+                 (frame (#"D", "\000\001\000\000\000\005ab") ^ ready)
+      val () = malformed "K with a 4-byte body" (frame (#"K", "\000\000\000\001") ^ ready)
+      val () = malformed "Q without NUL" (frame (#"Q", "SELECT 1") ^ ready)
+      val () = malformed "Q with bytes after its NUL" (frame (#"Q", "a\000b\000"))
+      val () = malformed "N without terminator" (frame (#"N", "Mhi\000"))
+      val () = malformed "T with fewer fields than announced" (frame (#"T", "\000\001"))
+      val () = malformed "R salt shorter than 4" (frame (#"R", "\000\000\000\005ab") ^ ready)
+      val () = malformed "D value length -2" (frame (#"D", "\000\001\255\255\255\254"))
+      val () = check "length field < 4 still raises Fail"
+                 ((ignore (P.decode "Q\000\000\000\003"); false) handle Fail _ => true | _ => false)
+
+      (* ---- 9. direction-aware decoding ----------------------------- *)
+      val () = section "decodeFrom"
+      fun from side s = Option.map #1 (P.decodeFrom side s)
+      val shortError = "E\000\000\000\015SERROR\000Mx\000\000"
+      val err = P.ErrorResponse [(#"S","ERROR"),(#"M","x")]
+      val () = check "backend E with 4 bytes after its first NUL"
+                 (from P.Backend shortError = SOME err)
+      val () = check "decode reads it as an ErrorResponse too"
+                 (Option.map #1 (P.decode shortError) = SOME err)
+      val () = check "frontend E is Execute"
+                 (from P.Frontend (P.encode (P.Execute { portal = "Sx", maxRows = 16777216 }))
+                  = SOME (P.Execute { portal = "Sx", maxRows = 16777216 }))
+      (* 0x01010000 rows: "Sx" NUL 01 01 00 00 also has the shape of an error *)
+      val () = check "decode: Execute with a large row limit"
+                 (Option.map #1 (P.decode (P.encode (P.Execute { portal = "Sx", maxRows = 16842752 })))
+                  = SOME (P.Execute { portal = "Sx", maxRows = 16842752 }))
+      val copyOut = frame (#"H", "\000\000\001\000\000")
+      val () = check "backend H is not Flush"
+                 (from P.Backend copyOut = SOME (P.Unknown (#"H", "\000\000\001\000\000")))
+      val () = check "decode: H with a body is not Flush"
+                 (Option.map #1 (P.decode copyOut)
+                  = SOME (P.Unknown (#"H", "\000\000\001\000\000")))
+      val () = check "frontend H is Flush" (from P.Frontend (P.encode P.Flush) = SOME P.Flush)
+      val close = frame (#"C", "Sstmt1\000")
+      val () = check "frontend C (Close) is not CommandComplete"
+                 (from P.Frontend close = SOME (P.Unknown (#"C", "Sstmt1\000")))
+      val () = check "backend C is CommandComplete"
+                 (from P.Backend (P.encode (P.CommandComplete "SELECT 3"))
+                  = SOME (P.CommandComplete "SELECT 3"))
+      val sasl = "c=biws,r=abc,p=xyz"
+      val () = check "p that is not one string is Unknown"
+                 (from P.Frontend (frame (#"p", sasl)) = SOME (P.Unknown (#"p", sasl))
+                  andalso Option.map #1 (P.decode (frame (#"p", sasl)))
+                          = SOME (P.Unknown (#"p", sasl)))
+      val () = check "backend D is DataRow, frontend D is Describe"
+                 (from P.Backend (P.encode (P.DataRow [NONE])) = SOME (P.DataRow [NONE])
+                  andalso from P.Frontend (P.encode (P.Describe { kind = #"S", name = "n" }))
+                          = SOME (P.Describe { kind = #"S", name = "n" }))
+      val () = check "a type the side does not send is Unknown"
+                 (from P.Backend (P.encode (P.Query "q")) = SOME (P.Unknown (#"Q", "q\000")))
+      (* protocol 3.2: the key is the rest of the message *)
+      val longKey = "\000\000\004\210abcdefgh"
+      val () = check "K with an 8-byte key is Unknown"
+                 (((from P.Backend (frame (#"K", longKey)) = SOME (P.Unknown (#"K", longKey))
+                    andalso Option.map #1 (P.decode (frame (#"K", longKey)))
+                            = SOME (P.Unknown (#"K", longKey)))) handle P.Malformed _ => false)
+      val () = check "decodeAllFrom"
+                 (P.decodeAllFrom P.Backend (shortError ^ ready ^ "Z\000")
+                  = ([err, P.ReadyForQuery #"I"], 2))
+      val () = check "decodeFrom: length field < 4 is Malformed"
+                 ((ignore (P.decodeFrom P.Backend "Z\000\000\000\003"); false)
+                  handle P.Malformed { tag = SOME #"Z", ... } => true | _ => false)
+
+      (* ---- 10. untagged packets ------------------------------------ *)
+      val () = section "startup packets"
+      val ssl = "\000\000\000\008\004\210\022\047"     (* 80877103 *)
+      fun startupIs name (bytes, packet) =
+        (check (name ^ " decodes") (P.decodeStartup bytes = SOME (packet, String.size bytes));
+         checkString (name ^ " encodes") (hex bytes, hex (P.encodeStartup packet)))
+      val () = startupIs "SSLRequest" (ssl, P.SSLRequest)
+      val () = startupIs "GSSENCRequest" ("\000\000\000\008\004\210\022\048", P.GSSENCRequest)
+      val () = startupIs "CancelRequest"
+                 ("\000\000\000\016\004\210\022\046\000\000\004\210abcd",
+                  P.CancelRequest { pid = 1234, key = "abcd" })
+      val () = startupIs "3.2 startup"
+                 ("\000\000\000\016\000\003\000\002user\000u\000\000",
+                  P.Startup { major = 3, minor = 2, params = [("user","u")] })
+      val () = check "3.0 startup, as from encode"
+                 (P.decodeStartup sBytes
+                  = SOME (P.Startup { major = 3, minor = 0, params = [("user","u")] }, 16))
+      val () = checkBool "startup truncated -> NONE"
+                 (true, P.decodeStartup (String.substring (ssl, 0, 7)) = NONE)
+      val () = malformed "decode does not wait for ever on SSLRequest" ssl
+      val copyData = P.Unknown (#"d", "\003\000\000" ^ CharVector.tabulate (249, fn _ => #"x"))
+      val () = check "tagged frame with 00 03 00 00 in bytes 4..7"
+                 (P.decode (P.encode copyData) = SOME (copyData, 257))
+
+      (* ---- 11. length limits --------------------------------------- *)
+      val () = section "length field"
+      val () = check "length 2^31-1 is just incomplete"
+                 ((P.decode "Q\127\255\255\255" = NONE) handle _ => false)
+      fun limited m = P.decodeWith { side = P.Frontend, maxFrame = m }
+      val () = check "maxFrame: a frame of exactly that size"
+                 (limited 14 qBytes = SOME (P.Query "SELECT 1", 14))
+      val () = check "maxFrame: rejected from the header alone"
+                 ((ignore (limited 13 (String.substring (qBytes, 0, 5))); false)
+                  handle P.Malformed _ => true | _ => false)
+
+      (* ---- 12. encode rejects what it cannot represent ------------- *)
+      val () = section "encode checks"
+      fun rejects name msg =
+        check name ((ignore (P.encode msg); false) handle P.Encode _ => true | _ => false)
+      val () = rejects "NUL in a startup value"
+                 (P.StartupMessage [("user", "a\000database\000x")])
+      val () = rejects "empty startup name" (P.StartupMessage [("", "x"), ("user", "a")])
+      val () = rejects "NUL in a query" (P.Query "a\000b")
+      val () = rejects "Describe kind" (P.Describe { kind = #"X", name = "" })
+      val () = rejects "NUL notice code" (P.ErrorResponse [(#"\000", "x")])
+      val () = rejects "65536 columns" (P.DataRow (List.tabulate (65536, fn _ => NONE)))
+      val () = rejects "columnAttr over 16 bits"
+                 (P.RowDescription [{ name = "a", tableOid = 0, columnAttr = 32768, typeOid = 23,
+                                      typeSize = 4, typeMod = ~1, formatCode = 0 }])
+      val () = check "NUL inside a value is data"
+                 (P.decode (P.encode (P.DataRow [SOME "a\000b"]))
+                  = SOME (P.DataRow [SOME "a\000b"], 14))
+
+      (* ---- 13. Bind counts and formats ----------------------------- *)
+      val () = section "Bind"
+      val () = check "40000 parameters"
+                 (case P.decode (P.encode (P.Bind { portal = "", statement = "",
+                                   params = List.tabulate (40000, fn _ => NONE) })) of
+                      SOME (P.Bind { params, ... }, 160013) => List.length params = 40000
+                    | _ => false)
+      val () = check "65535 columns"
+                 (case P.decode (P.encode (P.DataRow (List.tabulate (65535, fn _ => NONE)))) of
+                      SOME (P.DataRow cols, _) => List.length cols = 65535
+                    | _ => false)
+      val binary = { portal = "", statement = "", paramFormats = [1],
+                     params = [SOME "abcd"], resultFormats = [1] }
+      val binaryBytes = "B\000\000\000\024\000\000\000\001\000\001\000\001"
+                        ^ "\000\000\000\004abcd\000\001\000\001"
+      val () = checkString "binary Bind byte layout"
+                 (hex binaryBytes, hex (P.encode (P.bindWithFormats binary)))
+      val () = check "binary Bind keeps its formats"
+                 (case P.decodeFrom P.Frontend binaryBytes of
+                      SOME (m, 25) => P.bindFormats m = SOME binary
+                                      andalso P.encode m = binaryBytes
+                    | _ => false)
+      val () = check "all-zero formats decode to Bind"
+                 (Option.map #1 (P.decode (P.encode (P.bindWithFormats
+                    { portal = "p", statement = "s", paramFormats = [0],
+                      params = [NONE], resultFormats = [0, 0] })))
+                  = SOME (P.Bind { portal = "p", statement = "s", params = [NONE] }))
+      val () = check "bindFormats of a plain Bind"
+                 (P.bindFormats (P.Bind { portal = "p", statement = "s", params = [NONE] })
+                  = SOME { portal = "p", statement = "s", paramFormats = [],
+                           params = [NONE], resultFormats = [] })
+      val () = check "bindFormats of an Unknown that is not a Bind"
+                 ((P.bindFormats (P.Unknown (#"B", "x")) = NONE) handle _ => false)
+      val () = check "format count must be 0, 1 or one per parameter"
+                 ((ignore (P.bindWithFormats { portal = "", statement = "", paramFormats = [1, 0],
+                                               params = [NONE], resultFormats = [] }); false)
+                  handle P.Encode _ => true | _ => false)
     in
       Harness.run ()
     end
